@@ -5,7 +5,7 @@
    ========================================================= */
 
 const KEY = 'smenka.v1';
-const VERSION = '3.0';
+const VERSION = '3.1';
 const TAX = 0.23; // НДФЛ 18% + военный сбор 5%
 
 /* ---------- Типы дней ---------- */
@@ -116,6 +116,7 @@ function baseType(d) {
   const p = S.pattern;
   if (!p || !p.length || !S.start) return 'W';
   const n = dayNum(d) - dayNum(parseKey(S.start));
+  if (n < 0) return 'W'; // до начала учёта смен нет
   return p[((n % p.length) + p.length) % p.length];
 }
 
@@ -498,7 +499,7 @@ function patternPicker() {
         <div class="tools"><button data-act="ppDel">Убрать последний</button><button data-act="ppClear">Очистить</button></div>` : ''}
     </div>
     <div class="group" style="margin-top:10px">
-      <div class="row-f"><label for="st">Начало цикла<span class="hint">дата первой «${TYPES[S.pattern[0]].short}» в цикле</span></label><input id="st" type="date" value="${S.start}" data-bind="start"></div>
+      <div class="row-f"><label for="st">Начало учёта<span class="hint">первый день цикла («${TYPES[S.pattern[0]].short}»); раньше смены не считаются</span></label><input id="st" type="date" value="${S.start}" data-bind="start"></div>
     </div>`;
 }
 

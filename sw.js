@@ -1,6 +1,6 @@
 ﻿// Офлайн-режим: файлы приложения кешируются при установке.
 // При изменении любого файла приложения увеличь номер версии.
-const CACHE = 'smenka-v3';
+const CACHE = 'smenka-v4';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const FONT_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com'];
