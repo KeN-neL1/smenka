@@ -5,7 +5,7 @@
    ========================================================= */
 
 const KEY = 'smenka.v1';
-const VERSION = '3.1';
+const VERSION = '3.2';
 const TAX = 0.23; // НДФЛ 18% + военный сбор 5%
 
 /* ---------- Типы дней ---------- */
@@ -58,6 +58,9 @@ function defaults() {
     pay: { mode: 'shift', hourly: 100, nightPct: 20, tax: false },
     overrides: {},
     monthly: {},
+    done: {},                                  // отработанные смены: { 'ГГГГ-ММ-ДД': true }
+    admins: { list: [], days: 2, start: '' },  // администраторы сменяют друг друга блоками
+    adminOv: {},                               // замена администратора на один день: { дата: id }
   };
 }
 
@@ -76,6 +79,9 @@ function load() {
       pay: { ...d.pay, ...(raw.pay || {}) },
       overrides: raw.overrides || {},
       monthly: raw.monthly || {},
+      done: raw.done || {},
+      admins: { ...d.admins, ...(raw.admins || {}) },
+      adminOv: raw.adminOv || {},
     };
   } catch (e) { return d; }
 }
@@ -131,6 +137,39 @@ function nightHours(start, hours) {
   return total / 60;
 }
 
+// Смена считается отработанной только после отметки
+function isDone(c) { return TYPES[c.t].work && !!S.done[c.key]; }
+function canMark(c) { return TYPES[c.t].work && dayNum(c.d) <= dayNum(today()); }
+function isOver(c) {
+  const end = new Date(c.d);
+  end.setMinutes(toMin(c.from) + Math.round(c.hours * 60));
+  return end <= new Date();
+}
+// Закончившиеся, но не отмеченные смены за последние два месяца
+function unmarked() {
+  const list = [];
+  for (let i = 0; i <= 62; i++) {
+    const c = calc(addDays(today(), -i));
+    if (TYPES[c.t].work && !isDone(c) && isOver(c)) list.push(c);
+  }
+  return list;
+}
+
+/* ---------- Администраторы ---------- */
+function adminName(a) { return a.name.trim() || 'Админ ' + (S.admins.list.indexOf(a) + 1); }
+function adminColor(a) { return `var(--a${S.admins.list.indexOf(a) + 1})`; }
+function adminBase(d) {
+  const { list, days, start } = S.admins;
+  if (!list.length || !start) return null;
+  const n = dayNum(d) - dayNum(parseKey(start));
+  if (n < 0) return null;
+  return list[Math.floor(n / Math.max(1, Math.round(days) || 1)) % list.length];
+}
+function adminOf(d) {
+  const id = S.adminOv[keyOf(d)];
+  return (id && S.admins.list.find(a => a.id === id)) || adminBase(d);
+}
+
 function calc(d) {
   const key = keyOf(d);
   const ov = S.overrides[key] || null;
@@ -159,24 +198,30 @@ function calc(d) {
 function monthSummary(y, m) {
   const days = new Date(y, m + 1, 0).getDate();
   const tNum = dayNum(today());
-  const s = { gross: 0, sofar: 0, shifts: 0, hours: 0, night: 0, byType: { D: 0, N: 0, S: 0, V: 0, B: 0 }, changes: [], swaps: 0, bonus: 0, minus: 0, workPay: 0 };
+  const s = { gross: 0, sofar: 0, shifts: 0, hours: 0, night: 0, byType: { D: 0, N: 0, S: 0, V: 0, B: 0 }, changes: [], swaps: 0, bonus: 0, minus: 0, workPay: 0, done: 0, planned: 0, missed: 0 };
+  const now = today();
+  const isPast = new Date(y, m + 1, 1) <= now;
   for (let i = 1; i <= days; i++) {
     const d = new Date(y, m, i);
     const c = calc(d);
-    s.gross += c.pay;
-    if (dayNum(d) <= tNum) s.sofar += c.pay;
-    if (TYPES[c.t].work) { s.shifts++; s.hours += c.hours; s.night += c.night; s.workPay += c.pay; }
-    if (s.byType[c.t] != null) s.byType[c.t]++;
+    const work = TYPES[c.t].work, done = isDone(c);
     if (c.ov) { s.changes.push(c); if (c.ov.who) s.swaps++; }
+    if (work) {
+      s.planned++;
+      if (done) s.done++;
+      else if (isOver(c)) s.missed++;
+      if (isPast && !done) continue; // в прошедших месяцах — только отмеченные смены
+    }
+    s.gross += c.pay;
+    if (work ? done : dayNum(d) <= tNum) s.sofar += c.pay;
+    if (work) { s.shifts++; s.hours += c.hours; s.night += c.night; s.workPay += c.pay; }
+    if (s.byType[c.t] != null) s.byType[c.t]++;
   }
   const mm = S.monthly[ymKey(y, m)] || {};
   s.bonus = Number(mm.bonus) || 0;
   s.minus = Number(mm.minus) || 0;
   s.gross += s.bonus - s.minus;
-  const now = today();
-  if (y < now.getFullYear() || (y === now.getFullYear() && m < now.getMonth())) s.sofar = s.gross;
-  else if (y === now.getFullYear() && m === now.getMonth()) s.sofar += s.bonus - s.minus;
-  else s.sofar = 0;
+  if (new Date(y, m, 1) <= now) s.sofar += s.bonus - s.minus;
   s.net = S.pay.tax ? s.gross * (1 - TAX) : s.gross;
   return s;
 }
@@ -238,6 +283,7 @@ const IC = {
   left: '<svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></svg>',
   right: '<svg viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></svg>',
   close: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  check: '<svg viewBox="0 0 24 24"><path d="m5.5 12.5 4.2 4.2L18.5 8"/></svg>',
   chev: '<svg class="chev" viewBox="0 0 7 12"><path d="M1 1l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   cal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="4"/><path d="M3.5 10h17M8.5 3v4M15.5 3v4"/></svg>',
 };
@@ -265,6 +311,10 @@ function greeting() {
   if (h < 18) return 'Добрый день';
   return 'Добрый вечер';
 }
+function adminTag(d) {
+  const a = adminOf(d);
+  return a ? ` · <em class="adm" style="color:${adminColor(a)}">${esc(adminName(a))}</em>` : '';
+}
 function dayLabel(inDays, d) {
   if (inDays === 0) return 'сегодня';
   if (inDays === 1) return 'завтра';
@@ -277,7 +327,8 @@ function renderCal() {
   const t = today();
   const tc = calc(t);
   const live = liveShift();
-  const next = upcoming(t, 5);
+  const next = upcoming(t, 6);
+  const missed = unmarked();
   const nx = next.find(x => x.inDays > 0);
   const ms = monthSummary(t.getFullYear(), t.getMonth());
 
@@ -294,16 +345,31 @@ function renderCal() {
     k = `Сегодня · ${WD_MINI[t.getDay()]}, ${niceDate(t)}`;
     title = TYPES[tc.t].title;
     if (TYPES[tc.t].work) meta = `<b>${tc.from} – ${tc.to}</b> · ${hrs(tc.hours)} · ${money(tc.pay)}`;
-    else if (nx) meta = `Следующая смена — <b>${dayLabel(nx.inDays, nx.c.d)}</b> в ${nx.c.from}`;
+    else if (nx) meta = `Следующая смена — <b>${dayLabel(nx.inDays, nx.c.d)}</b> в\u00a0${nx.c.from}`;
     else meta = 'Смен пока не запланировано';
   }
 
+  const heroAdmin = adminOf(live ? live.c.d : t);
+
+  // Смены, которые закончились, но ещё не отмечены
+  const todo = missed.length ? `
+    <div class="sec"><h2>Отметь отработанные</h2>${missed.length > 1 ? `<button data-act="markAll">Отметить все · ${missed.length}</button>` : ''}</div>
+    <div class="card rows">${missed.slice(0, 3).map(c => `
+      <div class="r t-${c.t}">
+        <button class="r-main" data-act="openDay" data-key="${c.key}">
+          <div class="date"><b>${c.d.getDate()}</b><span>${WD_MINI[c.d.getDay()]}</span></div>
+          <i class="sw"></i>
+          <div class="body"><b>${TYPES[c.t].title}</b><span>${money(c.pay)}</span></div>
+        </button>
+        <button class="mark-btn" data-act="mark" data-key="${c.key}" aria-label="Отметить отработанной: ${niceDate(c.d)}">${IC.check}</button>
+      </div>`).join('')}${missed.length > 3 ? `<div class="more">и ещё ${missed.length - 3}</div>` : ''}</div>` : '';
+
   // Ближайшие смены
-  const rows = next.slice(0, 4).map(({ c, inDays }) => `
+  const rows = next.filter(x => !isDone(x.c) && !isOver(x.c)).slice(0, 4).map(({ c, inDays }) => `
     <button class="r t-${c.t}" data-act="openDay" data-key="${c.key}">
       <div class="date"><b>${c.d.getDate()}</b><span>${inDays === 0 ? 'сегодня' : inDays === 1 ? 'завтра' : WD_MINI[c.d.getDay()]}</span></div>
       <i class="sw"></i>
-      <div class="body"><b>${TYPES[c.t].title}</b><span>${c.from} – ${c.to} · ${hrs(c.hours)}${c.ov && c.ov.who ? ' · за ' + esc(c.ov.who) : ''}</span></div>
+      <div class="body"><b>${TYPES[c.t].title}</b><span>${c.from} – ${c.to}${adminTag(c.d)}${c.ov && c.ov.who ? ' · замена: ' + esc(c.ov.who) : ''}</span></div>
       <div class="amt">${money(c.pay)}</div>
     </button>`).join('');
 
@@ -317,18 +383,22 @@ function renderCal() {
     const d = addDays(startGrid, i);
     if (i >= 35 && d.getMonth() !== m) break;
     const c = calc(d);
-    const cls = ['day', 't-' + c.t, d.getMonth() !== m ? 'out' : '', dayNum(d) === tNum ? 'today' : ''].join(' ');
+    const cls = ['day', 't-' + c.t, d.getMonth() !== m ? 'out' : '', dayNum(d) === tNum ? 'today' : '', isDone(c) ? 'done' : ''].join(' ');
+    const adm = adminOf(d);
     const mk = c.ov ? `<i class="mk ${c.ov.who ? 'swap' : ''}"></i>` : '';
-    cells += `<button class="${cls}" data-act="openDay" data-key="${c.key}" aria-label="${niceDate(d)}, ${TYPES[c.t].name}"><span class="n">${d.getDate()}</span><i class="snout"></i>${mk}</button>`;
+    cells += `<button class="${cls}" data-act="openDay" data-key="${c.key}" aria-label="${niceDate(d)}, ${TYPES[c.t].name}${isDone(c) ? ', отработано' : ''}${adm ? ', админ ' + esc(adminName(adm)) : ''}"><span class="n">${d.getDate()}</span><i class="snout"></i>${mk}${S.admins.list.length ? `<span class="ad" style="${adm ? 'color:' + adminColor(adm) : ''}">${adm ? esc(adminName(adm)[0].toUpperCase()) : ''}</span>` : ''}</button>`;
   }
   const vs = monthSummary(y, m);
   const isCur = y === t.getFullYear() && m === t.getMonth();
   const used = new Set();
   for (let i = 1; i <= new Date(y, m + 1, 0).getDate(); i++) used.add(calc(new Date(y, m, i)).t);
-  const legend = ['D', 'N', 'S', 'V', 'B'].filter(x => used.has(x))
+  const hasWork = WORK.some(x => used.has(x));
+  const legend = (hasWork ? '<span><i class="lg-plan"></i>План</span><span><i class="lg-done"></i>Отработано</span>' : '') + ['D', 'N', 'S', 'V', 'B'].filter(x => used.has(x) && (x === 'V' || x === 'B' || WORK.filter(w => used.has(w)).length > 1))
     .map(x => `<span><i style="background:var(--${x.toLowerCase()})"></i>${TYPES[x].name}</span>`).join('')
     + (vs.swaps ? '<span><i style="background:var(--swap)"></i>Замена</span>' : '')
-    + (vs.changes.length > vs.swaps ? '<span><i style="background:var(--text-3)"></i>Изменено</span>' : '');
+    + (vs.changes.length > vs.swaps ? '<span><i style="background:var(--text-3)"></i>Изменено</span>' : '')
+    + S.admins.list.map(a => `<span><b style="color:${adminColor(a)}">${esc(adminName(a)[0].toUpperCase())}</b>${esc(adminName(a))}</span>`).join('');
+  const daysIn = new Date(y, m + 1, 0).getDate();
 
   el.innerHTML = `
     <div class="top">
@@ -341,12 +411,15 @@ function renderCal() {
       <div class="k">${k}</div>
       <div class="title">${title}</div>
       <div class="meta">${meta}</div>
+      ${heroAdmin ? `<div class="meta">Администратор — <b>${esc(adminName(heroAdmin))}</b></div>` : ''}
       ${prog}
       <div class="split">
         <div><b>${money(ms.gross)}</b><span>прогноз на ${MONTHS[t.getMonth()]}</span></div>
         <div><b>${money(ms.sofar)}</b><span>уже заработано</span></div>
       </div>
     </div>
+
+    ${todo}
 
     <div class="sec"><h2>Ближайшие смены</h2><span>${next.length ? '' : 'нет'}</span></div>
     <div class="card rows">${rows || '<div class="empty">В графике нет рабочих дней</div>'}</div>
@@ -366,9 +439,9 @@ function renderCal() {
     </div>
 
     <div class="card stats">
-      <div><b>${vs.shifts}</b><span>${plural(vs.shifts, 'смена', 'смены', 'смен')}</span></div>
+      <div><b>${vs.done} из ${vs.planned}</b><span>отработано</span></div>
       <div><b>${hrs(vs.hours)}</b><span>работы</span></div>
-      <div><b>${new Date(y, m + 1, 0).getDate() - vs.shifts}</b><span>${plural(new Date(y, m + 1, 0).getDate() - vs.shifts, 'день', 'дня', 'дней')} отдыха</span></div>
+      <div><b>${daysIn - vs.planned}</b><span>${plural(daysIn - vs.planned, 'день', 'дня', 'дней')} отдыха</span></div>
     </div>`;
   slideDir = '';
   bindSwipe(document.getElementById('calCard'));
@@ -442,15 +515,16 @@ function renderMoney() {
       <div class="total-k">${label}</div>
       <div class="total">${num(s.gross)}<small>₴</small></div>
       <div class="total-sub">${S.pay.tax ? `На руки после налогов ≈ <b>${money(s.net)}</b>` : `${s.shifts} ${plural(s.shifts, 'смена', 'смены', 'смен')} · ${hrs(s.hours)}`}</div>
+      ${s.missed ? `<div class="total-sub">Не отмечено: <b>${s.missed} ${plural(s.missed, 'смена', 'смены', 'смен')}</b></div>` : ''}
       ${isCur ? `<div class="meter"><i style="width:${pct}%"></i></div>
         <div class="meter-cap"><span>Заработано ${money(s.sofar)}</span><span>${Math.round(pct)}%</span></div>` : ''}
     </div>
 
     <div class="grid2">
-      <div class="card stat"><div class="k"><i style="background:var(--d)"></i>Смены</div><div class="v">${s.shifts}</div><div class="s">${[s.byType.D && s.byType.D + ' дн.', s.byType.N && s.byType.N + ' ночн.', s.byType.S && s.byType.S + ' сут.'].filter(Boolean).join(' · ') || 'нет смен'}</div></div>
+      <div class="card stat"><div class="k"><i style="background:var(--d)"></i>Смены</div><div class="v">${s.done} из ${s.planned}</div><div class="s">${[s.byType.D && s.byType.D + ' дн.', s.byType.N && s.byType.N + ' ночн.', s.byType.S && s.byType.S + ' сут.'].filter(Boolean).join(' · ') || (s.planned ? 'не отмечены' : 'нет смен')}</div></div>
       <div class="card stat"><div class="k"><i style="background:var(--n)"></i>Часы</div><div class="v">${hrs(s.hours)}</div><div class="s">ночных ${hrs(s.night)}</div></div>
       <div class="card stat"><div class="k"><i style="background:var(--v)"></i>За смену</div><div class="v">${s.shifts ? money(avg) : '—'}</div><div class="s">${s.hours ? money(s.workPay / s.hours) + ' в час' : '&nbsp;'}</div></div>
-      <div class="card stat"><div class="k"><i style="background:var(--swap)"></i>Замены</div><div class="v">${s.swaps}</div><div class="s">отдых: ${daysIn - s.shifts} ${plural(daysIn - s.shifts, 'день', 'дня', 'дней')}</div></div>
+      <div class="card stat"><div class="k"><i style="background:var(--swap)"></i>Замены</div><div class="v">${s.swaps}</div><div class="s">отдых: ${daysIn - s.planned} ${plural(daysIn - s.planned, 'день', 'дня', 'дней')}</div></div>
     </div>
 
     <div class="sec"><h2>Премии и вычеты</h2></div>
@@ -466,7 +540,7 @@ function renderMoney() {
     <div class="card chart">
       <div class="bars">${year.map((v, i) => `<div class="bar-c ${i === m ? 'cur' : ''}" data-act="goMonth" data-m="${i}"><div style="height:${Math.max(3, v / maxV * 100)}%"></div><span>${MONTHS_SHORT[i][0].toUpperCase()}</span></div>`).join('')}</div>
     </div>
-    <p class="note">Расчёт примерный: по ставкам из профиля, с учётом замен, отработанных часов и премий.</p>`;
+    <p class="note">«Заработано» — это смены с отметкой «Отработано». Прогноз считается по графику и ставкам из профиля.</p>`;
 }
 
 /* ---------- Экран «Профиль» ---------- */
@@ -501,6 +575,20 @@ function patternPicker() {
     <div class="group" style="margin-top:10px">
       <div class="row-f"><label for="st">Начало учёта<span class="hint">первый день цикла («${TYPES[S.pattern[0]].short}»); раньше смены не считаются</span></label><input id="st" type="date" value="${S.start}" data-bind="start"></div>
     </div>`;
+}
+
+function adminEditor() {
+  const { list, days, start } = S.admins;
+  const ord = ['Первый', 'Второй', 'Третий', 'Четвёртый'];
+  return `
+    <div class="group">
+      ${list.map((a, i) => `<div class="row-f"><label for="ad${a.id}">${ord[i]}</label><input id="ad${a.id}" class="wide" type="text" placeholder="Имя" maxlength="20" value="${esc(a.name)}" data-abind="${a.id}"><button class="icon-btn" data-act="adminDel" data-id="${a.id}" aria-label="Удалить: ${esc(adminName(a))}">${IC.close}</button></div>`).join('')}
+      ${list.length < 4 ? '<button class="row-f add-row" data-act="adminAdd">Добавить администратора</button>' : ''}
+      ${list.length ? `
+      <div class="row-f"><label for="adn">Дней подряд<span class="hint">сколько работает каждый, потом меняются</span></label><input id="adn" type="number" inputmode="numeric" min="1" value="${days}" data-bind="admins.days" data-num></div>
+      <div class="row-f"><label for="ads">Начало<span class="hint">первый рабочий день: ${esc(adminName(list[0]))}</span></label><input id="ads" type="date" value="${start}" data-bind="admins.start"></div>` : ''}
+    </div>
+    <p class="note">${list.length ? 'Если администраторы поменялись, нажми на день в календаре и выбери другого: изменится только эта дата.' : 'Впиши имена, и в календаре будет видно, какая смена с каким администратором.'}</p>`;
 }
 
 function payEditor() {
@@ -549,6 +637,9 @@ function renderSettings() {
 
     <div class="sec"><h2>График</h2></div>
     ${patternPicker()}
+
+    <div class="sec"><h2>Администраторы</h2></div>
+    ${adminEditor()}
 
     <div class="sec"><h2>Оплата</h2></div>
     ${payEditor()}
@@ -613,6 +704,11 @@ function renderSheet() {
   const pairInfo = o.pair && S.overrides[o.pair] && !(baseWork && c.t === 'W')
     ? `<p class="note">Связано с ${niceDate(parseKey(o.pair))}${o.who ? ' · ' + esc(o.who) : ''}</p>` : '';
 
+  const adm = adminOf(d), admBase = adminBase(d);
+  const admins = S.admins.list.length ? `
+    <div class="cap">Администратор</div>
+    <div class="types two">${S.admins.list.map(a => `<button class="type-btn ${adm === a ? 'on' : ''}" data-act="setAdmin" data-id="${a.id}"><i style="background:${adminColor(a)};box-shadow:none"></i><span class="el">${esc(adminName(a))}</span>${admBase === a ? '<em>график</em>' : ''}</button>`).join('')}</div>` : '';
+
   document.getElementById('sheet').innerHTML = `
     <div class="grabber"></div>
     <div class="sheet-head">
@@ -620,9 +716,12 @@ function renderSheet() {
       <div class="sub">По графику — ${TYPES[c.base].name.toLowerCase()}${c.ov ? ' · изменено' : ''}</div></div>
       <button class="close-x" data-act="closeSheet" aria-label="Закрыть">${IC.close}</button>
     </div>
+    ${canMark(c) ? `<div class="group" style="margin-bottom:16px"><div class="row-f"><span class="lbl">Смена отработана<span class="hint">${isDone(c) ? 'учтена в заработке' : 'отметь, чтобы учесть в заработке'}</span></span>
+      <label class="switch"><input type="checkbox" aria-label="Смена отработана" ${isDone(c) ? 'checked' : ''} data-done><span></span></label></div></div>` : ''}
     <div class="types">${types}</div>
     ${swap}
     ${pairInfo}
+    ${admins}
     <div class="cap">Детали</div>
     <div class="group">
       ${nowWork ? `<div class="row-f"><label for="dh">Часы<span class="hint">обычно ${hrs(S.types[c.t].len)}</span></label><input id="dh" type="number" inputmode="decimal" placeholder="${S.types[c.t].len}" value="${o.hours || ''}" data-dbind="hours"><span class="suffix">ч</span></div>` : ''}
@@ -661,7 +760,7 @@ function setDayType(t) {
   const base = baseType(parseKey(key));
   if (TYPES[base].work && o.t === 'W' && t !== 'W') unlinkPair(key);
   o.t = t;
-  if (!TYPES[t].work) delete o.hours;
+  if (!TYPES[t].work) { delete o.hours; delete S.done[key]; }
   ovClean(key);
   save();
   renderSheet();
@@ -787,6 +886,26 @@ const actions = {
   setType: el => setDayType(el.dataset.t),
   resetDay: () => { unlinkPair(openKey); delete S.overrides[openKey]; save(); renderSheet(); toast('День снова как в графике'); },
   theme: el => { S.theme = el.dataset.v; save(); applyTheme(); settingsRerender(); },
+  mark: el => { S.done[el.dataset.key] = true; saveNow(); renderTab(); toast('Смена отмечена'); },
+  markAll: () => { const l = unmarked(); l.forEach(c => { S.done[c.key] = true; }); saveNow(); renderTab(); toast(`Отмечено: ${l.length} ${plural(l.length, 'смена', 'смены', 'смен')}`); },
+  setAdmin: el => {
+    const b = adminBase(parseKey(openKey));
+    if (b && b.id === el.dataset.id) delete S.adminOv[openKey]; else S.adminOv[openKey] = el.dataset.id;
+    save(); renderSheet();
+  },
+  adminAdd: () => {
+    const id = 'a' + Date.now().toString(36);
+    if (!S.admins.start) S.admins.start = S.start;
+    S.admins.list.push({ id, name: '' });
+    save(); renderTab();
+    document.getElementById('ad' + id).focus();
+  },
+  adminDel: el => {
+    const id = el.dataset.id;
+    S.admins.list = S.admins.list.filter(a => a.id !== id);
+    for (const k of Object.keys(S.adminOv)) if (S.adminOv[k] === id) delete S.adminOv[k];
+    save(); renderTab();
+  },
   noPhoto: () => { S.avatar = { k: 'letter' }; save(); settingsRerender(); },
   preset: el => {
     const p = PRESETS.find(x => x.id === el.dataset.v);
@@ -835,6 +954,10 @@ document.addEventListener('input', e => {
     else if ('num' in el.dataset) v = v === '' ? 0 : Number(v.replace(',', '.')) || 0;
     setPath(el.dataset.bind, v);
     save();
+  } else if (el.dataset.abind) {
+    const a = S.admins.list.find(x => x.id === el.dataset.abind);
+    if (a) a.name = el.value;
+    save();
   } else if (el.dataset.mbind) {
     const k = ymKey(view.y, view.m);
     const mm = S.monthly[k] || (S.monthly[k] = {});
@@ -848,12 +971,21 @@ document.addEventListener('input', e => {
   }
 });
 
+// Последняя верная дата: пустую дату вернуть к ней
+let lastDate = '';
+document.addEventListener('focusin', e => { if (e.target.type === 'date' && e.target.value) lastDate = e.target.value; });
+
 document.addEventListener('change', e => {
   const el = e.target;
+  if ('done' in el.dataset && openKey) {
+    if (el.checked) S.done[openKey] = true; else delete S.done[openKey];
+    saveNow(); renderSheet(); return;
+  }
   if (el.dataset.act === 'import') { importData(el.files[0]); el.value = ''; return; }
   if (el.dataset.act === 'photo') { loadPhoto(el.files[0]); el.value = ''; return; }
   if (el.dataset.bind) {
-    if (el.dataset.bind === 'start' && !el.value) { el.value = S.start; return; }
+    if (el.type === 'date' && !el.value) { el.value = lastDate; setPath(el.dataset.bind, lastDate); save(); return; }
+    if (el.dataset.bind === 'admins.days') { S.admins.days = Math.min(31, Math.max(1, Math.round(S.admins.days) || 1)); el.value = S.admins.days; saveNow(); }
     if (el.type === 'checkbox' || el.type === 'date' || el.dataset.bind === 'name') { saveNow(); settingsRerender(); }
   } else if (el.dataset.mbind) {
     renderTab();
